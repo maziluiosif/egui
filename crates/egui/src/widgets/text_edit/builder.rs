@@ -11,7 +11,7 @@ use crate::{
     os::OperatingSystem,
     output::OutputEvent,
     response,
-    text_edit::state::TextEditCursorPurpose,
+    text_edit::state::{TextEditCursorPurpose, TextEditUndoText},
     text_selection::{
         self, CCursorRange, text_cursor_state::cursor_rect, visuals::paint_text_selection,
     },
@@ -91,6 +91,9 @@ pub struct TextEdit<'t> {
     char_limit: usize,
     return_key: Option<KeyboardShortcut>,
     background_color: Option<Color32>,
+    text_revision: Option<u64>,
+    emit_selection_events: bool,
+    scroll_to_cursor: bool,
 }
 
 impl WidgetWithState for TextEdit<'_> {
@@ -151,6 +154,9 @@ impl<'t> TextEdit<'t> {
             char_limit: usize::MAX,
             return_key: Some(KeyboardShortcut::new(Modifiers::NONE, Key::Enter)),
             background_color: None,
+            text_revision: None,
+            emit_selection_events: true,
+            scroll_to_cursor: true,
         }
     }
 
@@ -221,6 +227,29 @@ impl<'t> TextEdit<'t> {
     #[inline]
     pub fn suffix(mut self, suffix: impl IntoAtoms<'static>) -> Self {
         self.suffix = suffix.into_atoms();
+        self
+    }
+
+    /// Supply a revision that changes whenever the text is mutated outside this widget.
+    /// This lets large editors share undo snapshots across selection-only frames.
+    #[inline]
+    pub fn text_revision(mut self, revision: u64) -> Self {
+        self.text_revision = Some(revision);
+        self
+    }
+
+    /// Emit output events containing the complete text whenever the selection changes.
+    /// Disable this for large custom editors that manage their own selection accessibility.
+    #[inline]
+    pub fn emit_selection_events(mut self, emit: bool) -> Self {
+        self.emit_selection_events = emit;
+        self
+    }
+
+    /// Scroll to reveal the caret when editing or changing the selection.
+    #[inline]
+    pub fn scroll_to_cursor(mut self, scroll: bool) -> Self {
+        self.scroll_to_cursor = scroll;
         self
     }
 
@@ -458,6 +487,9 @@ impl TextEdit<'_> {
             char_limit,
             return_key,
             background_color,
+            text_revision,
+            emit_selection_events,
+            scroll_to_cursor,
         } = self;
 
         let text_color = text_color
@@ -465,7 +497,6 @@ impl TextEdit<'_> {
             // .unwrap_or_else(|| ui.style().interact(&response).text_color()); // too bright
             .unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
 
-        let prev_text = text.as_str().to_owned();
         let hint_text_str = hint_text.text().unwrap_or_default().to_string();
 
         let font_id = font_selection.resolve(ui.style());
@@ -524,6 +555,11 @@ impl TextEdit<'_> {
         };
 
         let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        if text_revision.is_none() || state.undo_revision != text_revision {
+            state.undo_text = TextEditUndoText::new(text.as_str());
+            state.undo_revision = text_revision;
+        }
+        let prev_text = state.undo_text.clone();
         let mut cursor_range = None;
         let mut prev_cursor_range = None;
 
@@ -555,6 +591,7 @@ impl TextEdit<'_> {
                     char_limit,
                     event_filter,
                     return_key,
+                    text_revision,
                 );
 
                 if changed {
@@ -850,7 +887,7 @@ impl TextEdit<'_> {
                 let primary_cursor_rect = cursor_rect(&galley, &cursor_range.primary, row_height)
                     .translate(galley_pos.to_vec2() - vec2(galley.rect.left(), 0.0));
 
-                if response.changed() || selection_changed {
+                if scroll_to_cursor && (response.changed() || selection_changed) {
                     // Scroll to keep primary cursor in view:
                     ui.scroll_to_rect(primary_cursor_rect, None);
                 }
@@ -923,12 +960,15 @@ impl TextEdit<'_> {
             response.widget_info(|| {
                 WidgetInfo::text_edit(
                     ui.is_enabled(),
-                    mask_if_password(password, prev_text.as_str()),
+                    mask_if_password(password, prev_text.as_ref()),
                     mask_if_password(password, text.as_str()),
                     hint_text_str.as_str(),
                 )
             });
-        } else if selection_changed && let Some(cursor_range) = cursor_range {
+        } else if emit_selection_events
+            && selection_changed
+            && let Some(cursor_range) = cursor_range
+        {
             let char_range = cursor_range.as_sorted_char_range();
             let info = WidgetInfo::text_selection_changed(
                 ui.is_enabled(),
@@ -940,7 +980,7 @@ impl TextEdit<'_> {
             response.widget_info(|| {
                 WidgetInfo::text_edit(
                     ui.is_enabled(),
-                    mask_if_password(password, prev_text.as_str()),
+                    mask_if_password(password, prev_text.as_ref()),
                     mask_if_password(password, text.as_str()),
                     hint_text_str.as_str(),
                 )
@@ -1009,6 +1049,7 @@ fn events(
     char_limit: usize,
     event_filter: EventFilter,
     return_key: Option<KeyboardShortcut>,
+    text_revision: Option<u64>,
 ) -> (bool, CCursorRange) {
     let os = ui.os();
 
@@ -1018,7 +1059,7 @@ fn events(
     // so that the undoer creates automatic saves even when there are no events for a while.
     state.undoer.lock().feed_state(
         ui.input(|i| i.time),
-        &(cursor_range, text.as_str().to_owned()),
+        &(cursor_range, state.undo_text.clone()),
     );
 
     let copy_if_not_password = |ui: &Ui, text: String| {
@@ -1129,9 +1170,10 @@ fn events(
                 if let Some((redo_ccursor_range, redo_txt)) = state
                     .undoer
                     .lock()
-                    .redo(&(cursor_range, text.as_str().to_owned()))
+                    .redo(&(cursor_range, state.undo_text.clone()))
                 {
                     text.replace_with(redo_txt);
+                    state.undo_text = redo_txt.clone();
                     Some(*redo_ccursor_range)
                 } else {
                     None
@@ -1147,9 +1189,10 @@ fn events(
                 if let Some((undo_ccursor_range, undo_txt)) = state
                     .undoer
                     .lock()
-                    .undo(&(cursor_range, text.as_str().to_owned()))
+                    .undo(&(cursor_range, state.undo_text.clone()))
                 {
                     text.replace_with(undo_txt);
+                    state.undo_text = undo_txt.clone();
                     Some(*undo_ccursor_range)
                 } else {
                     None
@@ -1281,9 +1324,13 @@ fn events(
 
     state.cursor.set_char_range(Some(cursor_range));
 
+    if any_change {
+        state.undo_text = TextEditUndoText::new(text.as_str());
+        state.undo_revision = text_revision;
+    }
     state.undoer.lock().feed_state(
         ui.input(|i| i.time),
-        &(cursor_range, text.as_str().to_owned()),
+        &(cursor_range, state.undo_text.clone()),
     );
 
     (any_change, cursor_range)

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 
 use epaint::text::cursor::CCursor;
 
@@ -9,7 +9,30 @@ use crate::{
     text_selection::{CCursorRange, TextCursorState},
 };
 
-pub type TextEditUndoer = crate::util::undoer::Undoer<(CCursorRange, String)>;
+#[derive(Clone, Default)]
+pub struct TextEditUndoText(Arc<str>);
+
+impl TextEditUndoText {
+    pub fn new(text: &str) -> Self {
+        Self(Arc::from(text))
+    }
+}
+
+impl Deref for TextEditUndoText {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for TextEditUndoText {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+pub type TextEditUndoer = crate::util::undoer::Undoer<(CCursorRange, TextEditUndoText)>;
 
 /// The text edit state stored between frames.
 ///
@@ -46,6 +69,14 @@ pub struct TextEditState {
     /// Wrapped in Arc for cheaper clones.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) undoer: Arc<Mutex<TextEditUndoer>>,
+
+    /// Shared text snapshot used by undo state. Selection-only frames reuse this allocation.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) undo_text: TextEditUndoText,
+
+    /// Caller-provided revision represented by `undo_text`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) undo_revision: Option<u64>,
 
     // Text offset within the widget area.
     // Used for sensing and singleline text clipping.
