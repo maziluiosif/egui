@@ -32,6 +32,14 @@ pub fn paint_text_selection(
         return;
     }
 
+    // oxi patch: when the selection is fully transparent (both fill and text stroke), painting it
+    // produces nothing visible, yet `Arc::make_mut` below deep-clones the galley and every selected
+    // row's mesh. A host that draws its own selection and keeps egui's invisible would otherwise pay
+    // that O(selected rows) cost every frame (e.g. Select All in a large document). Skip the work.
+    if visuals.selection.bg_fill.a() == 0 && visuals.selection.stroke.color.a() == 0 {
+        return;
+    }
+
     // We need to modify the galley (add text selection painting to it),
     // and so we need to clone it if it is shared:
     let galley: &mut Galley = Arc::make_mut(galley);
